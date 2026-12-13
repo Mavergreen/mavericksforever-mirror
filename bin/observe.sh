@@ -49,8 +49,11 @@ observe() {
     size=$(wc -c < "$work/$P_DMG")
     [ "$size" -ge "$P_MIN" ] || observe_fail "download is only $size bytes"
     pkgre=$(printf '%s' "$P_PKG" | sed 's/\./\\./g')
-    "$z" l "$work/$P_DMG" 2>/dev/null | grep -Eq "(^|[ /])$pkgre\$" ||
-        observe_fail "the download lists no $P_PKG"
+    "$z" l "$work/$P_DMG" > "$work/list" 2>&1; zst=$?
+    grep -Eq "(^|[ /])$pkgre\$" "$work/list" || {
+        tail -n 12 "$work/list" | sed 's/^/    /' >&2
+        observe_fail "the download lists no $P_PKG ($z l exited $zst; its last lines are above)"
+    }
     "$z" x -y "-o$work/dmg" "$work/$P_DMG" >/dev/null 2>&1 || observe_fail "cannot unpack the DMG"
     pkg=$(find "$work/dmg" -name "$P_PKG" -type f | head -n 1)
     [ -n "$pkg" ] || observe_fail "the DMG holds no $P_PKG"

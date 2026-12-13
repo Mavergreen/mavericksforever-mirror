@@ -59,6 +59,7 @@ jobs:
           command -v 7zz >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq 7zip; }
           SEVENZIP=7zz
           export SEVENZIP
+          7zz i 2>/dev/null | head -n 3
           mkdir out dmg
           sh bin/observe.sh "$PRODUCT" "out/$PRODUCT.json" "dmg/$PRODUCT.dmg"
 
