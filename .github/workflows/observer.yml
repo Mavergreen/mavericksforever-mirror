@@ -1,0 +1,200 @@
+name: observer
+
+# Mavericks Forever overwrites each download in place (https://mavericksforever.com/downloads/<DMG>):
+# no versioned releases. This records what each one is, daily, for Renovate (a custom datasource
+# reading <short>.json from this repo's observed branch) to propose bumps of a pinned version and
+# SHA-256, and keeps every version it sees, byte for byte, as a release here, because upstream's URL
+# serves only the newest. The downloads are bin/products.sh's: aquatransport and mip. Three jobs:
+# - observe (contents: read), one leg per download, downloads the DMG and reads it with 7-Zip --
+#   read, never run -- and uploads the small JSON and, as a separate artifact, the DMG.
+# - mirror holds no GITHUB_TOKEN permission. Each leg mints a mavergreen-pins-bot App token that
+#   can write contents to this repo and nothing else, and runs bin/mirror.sh, which hashes the DMG
+#   and uploads it, never opening it, with GitHub's tarball of the upstream source beside it, only
+#   listed to check it holds the license, never unpacked. This is the one place upstream's bytes sit
+#   beside a token that can write: a narrow, deliberate exception to the family's rule
+#   (mavergreen-swift's pins-bot.yml header). The script never deletes or replaces, and this repo's
+#   immutable releases and tag ruleset forbid it; every consumer checks by SHA-256. The App's key,
+#   which could mint wider tokens, is seen only by the minting step, and nothing upstream runs. A
+#   leg that mirrored uploads its JSON again as mirrored-<short>, after the token's step.
+# - publish (contents: write) runs once the mirror legs are done, whatever they did, and merges only
+#   the downloads that were mirrored, so Renovate never sees a version it cannot fetch, and one
+#   download's failure never holds back the other's. It downloads only the JSON, touches no upstream
+#   byte, and runs only code checked out at github.sha: it merges each JSON into the branch's
+#   <short>.json (bin/observe.sh --merge keeps every version seen, each with its last-seen digest),
+#   and commits and pushes only if a file changed. The token is in the environment of that last step
+#   alone; the merge step has none. It never checks out or pushes main.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: observer
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [aquatransport, mip]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # platform: p7zip 16.02 cannot read MIP.dmg's zlib UDIF; 7-Zip 21 and later (7zz) can
+      - name: Observe the live download
+        env:
+          PRODUCT: ${{ matrix.product }}
+        run: |
+          set -eu
+          command -v 7zz >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq 7zip; }
+          SEVENZIP=7zz
+          export SEVENZIP
+          mkdir out dmg
+          sh bin/observe.sh "$PRODUCT" "out/$PRODUCT.json" "dmg/$PRODUCT.dmg"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: observed-${{ matrix.product }}
+          path: out/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: observed-dmg-${{ matrix.product }}
+          path: dmg/
+          if-no-files-found: error
+          retention-days: 7
+
+  mirror:
+    needs: observe
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [aquatransport, mip]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: observed-${{ matrix.product }}
+          path: observed
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: observed-dmg-${{ matrix.product }}
+          path: dmg
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: |
+            bin/mirror.sh
+            bin/products.sh
+          sparse-checkout-cone-mode: false
+
+      - name: A pins-bot App token, contents write on this repo alone
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PINS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.PINS_BOT_PRIVATE_KEY }}
+          owner: Mavergreen
+          repositories: mavericksforever-mirror
+          permission-contents: write
+
+      - name: Mirror the download
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PRODUCT: ${{ matrix.product }}
+        run: |
+          set -eu
+          sh src/bin/mirror.sh "$PRODUCT" "observed/$PRODUCT.json" "dmg/$PRODUCT.dmg"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mirrored-${{ matrix.product }}
+          path: observed/
+          if-no-files-found: error
+
+  publish:
+    needs: mirror
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mirrored-*
+          path: mirrored
+          merge-multiple: true
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: |
+            bin/observe.sh
+            bin/products.sh
+          sparse-checkout-cone-mode: false
+
+      # No token here: this step runs the merge, and a public repo's branch is fetched without one.
+      - name: Merge into the branch
+        id: merge
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          branch=observed
+          git init -q branch
+          cd branch
+          url="https://github.com/${REPO}.git"
+          if git ls-remote --exit-code --heads "$url" "$branch" >/dev/null; then
+            git fetch -q --depth=1 "$url" "$branch"
+            git checkout -q -b "$branch" FETCH_HEAD
+          else
+            git checkout -q --orphan "$branch"
+          fi
+          changed=false
+          for new in ../mirrored/*.json; do
+            [ -f "$new" ] || continue
+            f=${new##*/}
+            [ -f "$f" ] || : > "$f"
+            sh ../src/bin/observe.sh --merge "$f" "$new" "../merged-$f"
+            if cmp -s "../merged-$f" "$f"; then echo "$f: nothing new."; else cp "../merged-$f" "$f"; changed=true; fi
+          done
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      # The only step with the token: it commits the merged files and pushes them.
+      - name: Commit and push
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          branch=observed
+          cd branch
+          url="https://github.com/${REPO}.git"
+          auth="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          what=$(for new in ../mirrored/*.json; do python3 -I -c 'import json,os,sys; r=json.load(open(sys.argv[1]))["releases"][0]; print(os.path.basename(sys.argv[1])[:-5], r["version"], "(" + r["digest"][:12] + ")")' "$new"; done | paste -sd, - | sed 's/,/, /g')
+          git add -- *.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "observe: $what"
+          git -c "$auth" push "$url" "HEAD:refs/heads/${branch}"
