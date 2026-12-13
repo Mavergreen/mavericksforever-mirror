@@ -50,16 +50,17 @@ jobs:
         with:
           persist-credentials: false
 
-      # platform: p7zip 16.02 cannot read MIP.dmg's zlib UDIF; 7-Zip 21 and later (7zz) can
+      # platform: p7zip 16.02 cannot read MIP.dmg's zlib UDIF; 7-Zip 21 and later can. Ubuntu's 7zip
+      #   package installs it as 7z (no 7zz), replacing p7zip's.
       - name: Observe the live download
         env:
           PRODUCT: ${{ matrix.product }}
         run: |
           set -eu
-          command -v 7zz >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq 7zip; }
-          SEVENZIP=7zz
+          command -v 7zz >/dev/null || dpkg -s 7zip >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq 7zip; }
+          if command -v 7zz >/dev/null; then SEVENZIP=7zz; else SEVENZIP=7z; fi
           export SEVENZIP
-          7zz i 2>/dev/null | head -n 3
+          "$SEVENZIP" i 2>/dev/null | grep -m1 '^7-Zip' || { echo "$SEVENZIP is not 7-Zip 21 or later" >&2; exit 1; }
           mkdir out dmg
           sh bin/observe.sh "$PRODUCT" "out/$PRODUCT.json" "dmg/$PRODUCT.dmg"
 
